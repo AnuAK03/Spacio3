@@ -11,6 +11,7 @@ import {
   List,
   MapPin,
   Pulse,
+  QrCode,
   Robot,
   ShieldCheck,
   ShieldWarning,
@@ -21,6 +22,7 @@ import {
 } from '@phosphor-icons/react';
 import { AdminPortalView, AdminSubTab } from './components/AdminPortalView';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { AttendantPortalView } from './components/AttendantPortalView';
 import { DashboardView } from './components/DashboardView';
 import { DriverGuidelinesView } from './components/DriverGuidelinesView';
 import {
@@ -59,6 +61,7 @@ type AppTab =
   | 'provider-facilities'
   | 'provider-bookings'
   | 'provider-settlements'
+  | 'attendant-gate'
   | 'admin-overview'
   | 'admin-providers'
   | 'admin-spaces'
@@ -70,7 +73,7 @@ export default function App() {
   const [user, setUser] = useState<UserSession | null>(null);
   const [activeTab, setActiveTab] = useState<AppTab>('find');
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string>('VEH-SUV-01');
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>('');
   const [userWallet, setUserWallet] = useState<PrepaidWallet | null>(null);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -132,33 +135,38 @@ export default function App() {
   useEffect(() => {
     if (!authToken || !user || !snapshot) return;
     const hasActiveClearance = snapshot.spaces.some((s) => s.occupancyState === 'CLEARANCE');
-    if (!hasActiveClearance) return;
+    const hasExpiringBookings = snapshot.bookings.some(
+      (b) => (b.status === 'held' || b.status === 'confirmed') && Boolean(b.expiresAt)
+    );
+    if (!hasActiveClearance && !hasExpiringBookings) return;
     const timer = window.setInterval(() => {
       void fetchWorkspace();
-    }, 30000);
+    }, 20000);
     return () => window.clearInterval(timer);
   }, [authToken, user, snapshot, fetchWorkspace]);
 
   useEffect(() => {
     if (!user || user.role !== 'driver' || !snapshot) return;
+    const cleanEmail = user.email.toLowerCase();
     const existingProfile = snapshot.driverProfiles.find(
-      (p) => p.email.toLowerCase() === user.email.toLowerCase()
+      (p) => p.email.toLowerCase() === cleanEmail
     );
-    if (existingProfile?.registeredVehicleId) {
+    const ownedVehicles = snapshot.vehicles.filter(
+      (v) =>
+        v.ownerEmail?.toLowerCase() === cleanEmail ||
+        (existingProfile?.registeredVehicleId && v.id === existingProfile.registeredVehicleId)
+    );
+    if (ownedVehicles.some((v) => v.id === selectedVehicleId)) {
+      return;
+    }
+    if (
+      existingProfile?.registeredVehicleId &&
+      ownedVehicles.some((v) => v.id === existingProfile.registeredVehicleId)
+    ) {
       setSelectedVehicleId(existingProfile.registeredVehicleId);
       return;
     }
-    const ownedVehicle = snapshot.vehicles.find(
-      (v) => v.ownerEmail?.toLowerCase() === user.email.toLowerCase()
-    );
-    if (ownedVehicle) {
-      setSelectedVehicleId(ownedVehicle.id);
-    } else if (
-      snapshot.vehicles.length > 0 &&
-      !snapshot.vehicles.some((v) => v.id === selectedVehicleId)
-    ) {
-      setSelectedVehicleId(snapshot.vehicles[0].id);
-    }
+    setSelectedVehicleId(ownedVehicles[0]?.id || '');
   }, [user, snapshot, selectedVehicleId]);
 
   useEffect(() => {
@@ -184,10 +192,13 @@ export default function App() {
 
   const handleAuthComplete = (session: UserSession, token: string) => {
     setSnapshot(null);
+    setSelectedVehicleId('');
     setAuthToken(token);
     setUser(session);
     if (session.role === 'host') {
       setActiveTab('provider-onboarding');
+    } else if (session.role === 'attendant') {
+      setActiveTab('attendant-gate');
     } else if (session.role === 'admin') {
       setActiveTab('admin-overview');
     } else {
@@ -243,11 +254,15 @@ export default function App() {
         driverName: currentDriverProfile?.fullName || user?.name || 'Driver',
         driverEmail: user?.email,
         driverLicense: currentDriverProfile?.licenseNumber,
+        clientTimezoneOffsetMin: new Date().getTimezoneOffset(),
       }),
     });
     const data = await res.json();
     if (!res.ok) {
       showToast('error', data.error || 'Could not reserve spot');
+      if (data.code === 'PROFILE_INCOMPLETE') {
+        setActiveTab('profile');
+      }
       return null;
     }
     setSnapshot(data.snapshot);
@@ -677,15 +692,15 @@ export default function App() {
     });
     const data = await res.json();
     if (!res.ok) {
-      showToast('error', data.error || 'Host gate scan verification failed');
+      showToast('error', data.error || 'Gate scan verification failed');
       return { ok: false, error: data.error as string };
     }
     if (data.snapshot) setSnapshot(data.snapshot);
     showToast(
       'success',
-      `Spot scan verified! ${data.booking?.id} (${data.booking?.vehiclePlate || data.booking?.vehicleLabel}) checked in -> bay OCCUPIED.`
+      `Gate check-in verified! ${data.booking?.id} (${data.booking?.vehiclePlate || data.booking?.vehicleLabel}) checked in -> bay OCCUPIED.`
     );
-    return { ok: true };
+    return { ok: true, booking: data.booking as BookingRecord | undefined };
   };
 
   // =========================================================================
@@ -1087,6 +1102,8 @@ export default function App() {
           { id: 'provider-bookings', label: 'Bookings & Extensions', icon: Buildings },
           { id: 'provider-settlements', label: 'Settlements & Incidents', icon: CurrencyInr },
         ]
+      : user.role === 'attendant'
+      ? [{ id: 'attendant-gate', label: 'Gate Scanner', icon: QrCode }]
       : user.role === 'admin'
       ? [
           { id: 'admin-overview', label: 'Overview', icon: SquaresFour },
@@ -1106,6 +1123,8 @@ export default function App() {
   const activeAccentClass =
     user.role === 'host'
       ? 'bg-emerald-50 text-[#047857]'
+      : user.role === 'attendant'
+      ? 'bg-teal-50 text-[#0F766E]'
       : user.role === 'admin'
       ? 'bg-indigo-50 text-[#4338CA]'
       : 'bg-[#FFF0EA] text-[#C83709]';
@@ -1113,6 +1132,8 @@ export default function App() {
   const roleHomeTab: AppTab =
     user.role === 'host'
       ? 'provider-onboarding'
+      : user.role === 'attendant'
+      ? 'attendant-gate'
       : user.role === 'admin'
       ? 'admin-overview'
       : 'find';
@@ -1377,12 +1398,17 @@ export default function App() {
                 wallet={currentWallet}
                 onSelectVehicle={setSelectedVehicleId}
                 onSelectLocation={handleSelectLocation}
-                onSaveProfile={handleSaveDriverProfile}
                 onCreateHold={handleCreateHold}
                 onPayWithWallet={handlePayWithWallet}
                 onTopUpWallet={handleTopUpWallet}
                 onNavigateDashboard={() => setActiveTab('dashboard')}
-                onNavigateProfile={() => setActiveTab('profile')}
+                onNavigateProfile={() => {
+                  showToast(
+                    'error',
+                    'Please register and save your Driving License Number, Vehicle Model, and Vehicle Number in My Profile before booking.'
+                  );
+                  setActiveTab('profile');
+                }}
               />
             )}
 
@@ -1449,6 +1475,7 @@ export default function App() {
                 onSaveProfile={handleSaveDriverProfile}
                 onAddVehicle={handleAddVehicle}
                 onDeleteVehicle={handleDeleteVehicle}
+                onFindParking={() => setActiveTab('find')}
                 onLogout={handleLogout}
               />
             )}
@@ -1487,6 +1514,18 @@ export default function App() {
                 onDeleteFacility={handleDeleteFacility}
                 onAssignFacilityDriver={handleAssignFacilityDriver}
                 onCancelBookingHost={handleCancelBookingHost}
+              />
+            )}
+
+            {/* ATTENDANT INTERFACE */}
+            {user.role === 'attendant' && (
+              <AttendantPortalView
+                user={user}
+                facilities={snapshot.facilities}
+                bookings={snapshot.bookings}
+                onVerifyEntry={handleHostScanDriverQr}
+                onConfirmDeparture={handleConfirmDeparture}
+                onLogout={handleLogout}
               />
             )}
 

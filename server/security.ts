@@ -101,7 +101,12 @@ export function verifySessionToken(token: string | undefined): UserSession | nul
     };
     if (!parsed.exp || Date.now() > parsed.exp) return null;
     if (!parsed.id || !parsed.email || !parsed.name) return null;
-    if (parsed.role !== 'driver' && parsed.role !== 'host' && parsed.role !== 'admin') {
+    if (
+      parsed.role !== 'driver' &&
+      parsed.role !== 'host' &&
+      parsed.role !== 'attendant' &&
+      parsed.role !== 'admin'
+    ) {
       return null;
     }
     return {
@@ -114,6 +119,8 @@ export function verifySessionToken(token: string | undefined): UserSession | nul
         parsed.accentHex ||
         (parsed.role === 'host'
           ? '#047857'
+          : parsed.role === 'attendant'
+          ? '#0F766E'
           : parsed.role === 'admin'
           ? '#4338CA'
           : '#C83709'),

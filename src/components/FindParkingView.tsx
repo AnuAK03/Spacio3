@@ -10,8 +10,6 @@ import {
   Lightning,
   MagnifyingGlass,
   MapPin,
-  PencilSimple,
-  Plus,
   ShieldCheck,
   ShieldWarning,
   Star,
@@ -32,11 +30,9 @@ import {
   SupervisorVerdict,
   UserSession,
   VehicleProfile,
-  VehicleType,
   WheelerCategory,
 } from '../types/parkpool';
 import { BengaluruLiveMap } from './BengaluruLiveMap';
-import { DriverProfilePayload } from './DriverProfileView';
 
 interface FindParkingViewProps {
   user: UserSession;
@@ -50,7 +46,6 @@ interface FindParkingViewProps {
   wallet?: PrepaidWallet;
   onSelectVehicle: (id: string) => void;
   onSelectLocation: (loc: BengaluruLocation) => Promise<void>;
-  onSaveProfile: (payload: DriverProfilePayload) => Promise<void>;
   onCreateHold: (params: {
     spaceId: string;
     vehicleId: string;
@@ -130,6 +125,24 @@ function fmt12(min: number): string {
   return `${h12}:${String(m).padStart(2, '0')} ${period}`;
 }
 
+function fmtExpiry12(expiryMin: number): string {
+  const wrapped = expiryMin >= 24 * 60 ? expiryMin - 24 * 60 : expiryMin;
+  const suffix = expiryMin >= 24 * 60 ? ' (after midnight)' : '';
+  return `${fmt12(wrapped)}${suffix}`;
+}
+
+function getInitialSingleDayWindow(): { startMin: number; endMin: number } {
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  if (nowMin < 13 * 60 + 30) {
+    return { startMin: 14 * 60, endMin: 17 * 60 + 30 };
+  }
+  const roundedUp = Math.ceil((nowMin + 30) / 30) * 30;
+  const startMin = Math.min(22 * 60, Math.max(6 * 60, roundedUp));
+  const endMin = Math.min(23 * 60 + 30, startMin + 120);
+  return { startMin, endMin };
+}
+
 export const FindParkingView: React.FC<FindParkingViewProps> = ({
   user,
   locations,
@@ -142,7 +155,6 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
   wallet,
   onSelectVehicle,
   onSelectLocation,
-  onSaveProfile,
   onCreateHold,
   onPayWithWallet,
   onTopUpWallet,
@@ -158,10 +170,12 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     source: 'hub',
   };
 
+  const initialWindow = useMemo(() => getInitialSingleDayWindow(), []);
+
   // Applied Search State (drives map and space results)
   const [activeLocation, setActiveLocation] = useState<BengaluruLocation>(defaultLoc);
-  const [appliedStartMin, setAppliedStartMin] = useState(14 * 60);
-  const [appliedEndMin, setAppliedEndMin] = useState(17 * 60 + 30);
+  const [appliedStartMin, setAppliedStartMin] = useState(initialWindow.startMin);
+  const [appliedEndMin, setAppliedEndMin] = useState(initialWindow.endMin);
   const [appliedFilterMode, setAppliedFilterMode] = useState<'all' | 'covered' | 'ev' | 'lowest'>('all');
   const [appliedWheelerCategory, setAppliedWheelerCategory] = useState<WheelerCategory>(
     driverProfile?.wheelerCategory || 'four_wheeler'
@@ -175,65 +189,62 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
   const [searchingLocations, setSearchingLocations] = useState(false);
   const locationBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const [draftStartMin, setDraftStartMin] = useState(14 * 60);
-  const [draftEndMin, setDraftEndMin] = useState(17 * 60 + 30);
+  const [draftStartMin, setDraftStartMin] = useState(initialWindow.startMin);
+  const [draftEndMin, setDraftEndMin] = useState(initialWindow.endMin);
   const [draftFilterMode, setDraftFilterMode] = useState<'all' | 'covered' | 'ev' | 'lowest'>('all');
   const [draftWheelerCategory, setDraftWheelerCategory] = useState<WheelerCategory>(
     driverProfile?.wheelerCategory || 'four_wheeler'
   );
   const [draftVehicleId, setDraftVehicleId] = useState<string>(selectedVehicleId);
   const [selectedFacilityId, setSelectedFacilityId] = useState<string>('FAC-01');
+  const [selectedLicenseNumber, setSelectedLicenseNumber] = useState<string>(
+    driverProfile?.licenseNumber?.trim() || ''
+  );
 
   // GPS / Current Location Access State
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsStatusMsg, setGpsStatusMsg] = useState<string | null>(null);
 
-  // Inline Quick-Edit / Mandatory Profile Enrollment State
-  const [inlineEditOpen, setInlineEditOpen] = useState(false);
-  const [enrollmentModalOpen, setEnrollmentModalOpen] = useState(false);
-  const [pendingBookBay, setPendingBookBay] = useState<CandidateEvaluation | null>(null);
+  const registeredVehicles = useMemo(() => {
+    const cleanEmail = user.email.trim().toLowerCase();
+    return vehicles.filter(
+      (v) =>
+        v.ownerEmail?.toLowerCase() === cleanEmail ||
+        (driverProfile?.registeredVehicleId && v.id === driverProfile.registeredVehicleId)
+    );
+  }, [vehicles, user.email, driverProfile?.registeredVehicleId]);
 
-  const [formFullName, setFormFullName] = useState(driverProfile?.fullName || user.name);
-  const [formPhone, setFormPhone] = useState(driverProfile?.phone || '+91 ');
-  const [formLicense, setFormLicense] = useState(driverProfile?.licenseNumber || '');
-  const [formLicenseValidTill, setFormLicenseValidTill] = useState(
-    driverProfile?.licenseValidTill || '2032-12-31'
-  );
-  const [formWheeler, setFormWheeler] = useState<WheelerCategory>(
-    driverProfile?.wheelerCategory || 'four_wheeler'
-  );
-  const [formVehicleType, setFormVehicleType] = useState<VehicleType>(
-    driverProfile?.vehicleType || 'suv'
-  );
-  const [formVehicleModel, setFormVehicleModel] = useState(driverProfile?.vehicleModel || '');
-  const [formPlateNumber, setFormPlateNumber] = useState(driverProfile?.plateNumber || '');
-  const [formIsEv, setFormIsEv] = useState(driverProfile?.isEv ?? false);
-  const [profileSaving, setProfileSaving] = useState(false);
-  const [profileFormError, setProfileFormError] = useState<string | null>(null);
-
-  // Sync saved profile defaults when loaded or updated
-  useEffect(() => {
-    if (!driverProfile) return;
-    setFormFullName(driverProfile.fullName);
-    setFormPhone(driverProfile.phone);
-    setFormLicense(driverProfile.licenseNumber);
-    setFormLicenseValidTill(driverProfile.licenseValidTill);
-    setFormWheeler(driverProfile.wheelerCategory);
-    setFormVehicleType(driverProfile.vehicleType);
-    setFormVehicleModel(driverProfile.vehicleModel);
-    setFormPlateNumber(driverProfile.plateNumber);
-    setFormIsEv(driverProfile.isEv);
-  }, [driverProfile]);
+  const registeredLicenseOptions = useMemo(() => {
+    const raw = driverProfile?.licenseNumber?.trim();
+    return raw && raw.length >= 6 ? [raw] : [];
+  }, [driverProfile?.licenseNumber]);
 
   useEffect(() => {
-    if (!selectedVehicleId) return;
-    setDraftVehicleId(selectedVehicleId);
-    const active = vehicles.find((v) => v.id === selectedVehicleId);
-    if (active) {
-      setDraftWheelerCategory(active.wheelerCategory);
-      setAppliedWheelerCategory(active.wheelerCategory);
+    if (registeredLicenseOptions.length > 0) {
+      if (!selectedLicenseNumber || !registeredLicenseOptions.includes(selectedLicenseNumber)) {
+        setSelectedLicenseNumber(registeredLicenseOptions[0]);
+      }
+    } else {
+      setSelectedLicenseNumber('');
     }
-  }, [selectedVehicleId, vehicles]);
+  }, [registeredLicenseOptions, selectedLicenseNumber]);
+
+  useEffect(() => {
+    if (registeredVehicles.length === 0) {
+      setDraftVehicleId('');
+      return;
+    }
+    const preferred =
+      registeredVehicles.find((v) => v.id === selectedVehicleId) ||
+      registeredVehicles.find((v) => v.id === driverProfile?.registeredVehicleId) ||
+      registeredVehicles[0];
+    setDraftVehicleId(preferred.id);
+    if (selectedVehicleId !== preferred.id) {
+      onSelectVehicle(preferred.id);
+    }
+    setDraftWheelerCategory(preferred.wheelerCategory);
+    setAppliedWheelerCategory(preferred.wheelerCategory);
+  }, [registeredVehicles, selectedVehicleId, driverProfile?.registeredVehicleId, onSelectVehicle]);
 
   useEffect(() => {
     const onOutsideClick = (e: MouseEvent) => {
@@ -269,40 +280,51 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [locationQuery, locationDropdownOpen, locations, draftLocation.name]);
 
-  const registeredVehicles = useMemo(() => {
-    const cleanEmail = user.email.trim().toLowerCase();
-    return vehicles.filter(
-      (v) =>
-        v.ownerEmail?.toLowerCase() === cleanEmail ||
-        (driverProfile?.registeredVehicleId && v.id === driverProfile.registeredVehicleId)
-    );
-  }, [vehicles, user.email, driverProfile?.registeredVehicleId]);
-
-  const headerVehicleOptions =
-    registeredVehicles.length > 0 ? registeredVehicles : vehicles.slice(0, 4);
-
-  const filteredDraftVehicles = useMemo(
-    () => vehicles.filter((v) => v.wheelerCategory === draftWheelerCategory),
-    [vehicles, draftWheelerCategory]
+  const selectedOwnedVehicle = useMemo(
+    () =>
+      registeredVehicles.find((v) => v.id === selectedVehicleId) ||
+      registeredVehicles.find((v) => v.id === draftVehicleId) ||
+      registeredVehicles[0],
+    [registeredVehicles, selectedVehicleId, draftVehicleId]
   );
 
-  const filteredAppliedVehicles = useMemo(
-    () => vehicles.filter((v) => v.wheelerCategory === appliedWheelerCategory),
-    [vehicles, appliedWheelerCategory]
+  const previewVehicle = useMemo(
+    () =>
+      selectedOwnedVehicle ||
+      vehicles.find((v) => v.wheelerCategory === appliedWheelerCategory) ||
+      vehicles[0],
+    [selectedOwnedVehicle, vehicles, appliedWheelerCategory]
   );
 
-  const draftVehicle =
-    filteredDraftVehicles.find((v) => v.id === draftVehicleId) ||
-    filteredDraftVehicles[0] ||
-    vehicles[0];
+  const missingProfileDetails = useMemo(() => {
+    const missing: string[] = [];
+    if (registeredLicenseOptions.length === 0) missing.push('Driving License Number');
+    if (
+      registeredVehicles.length === 0 ||
+      !selectedOwnedVehicle ||
+      !extractVehicleModel(selectedOwnedVehicle).trim()
+    ) {
+      missing.push('Vehicle Model');
+    }
+    if (
+      registeredVehicles.length === 0 ||
+      !selectedOwnedVehicle ||
+      !selectedOwnedVehicle.plateNumber?.trim()
+    ) {
+      missing.push('Vehicle Number');
+    }
+    return missing;
+  }, [registeredLicenseOptions.length, registeredVehicles.length, selectedOwnedVehicle]);
 
-  const vehicle =
-    filteredAppliedVehicles.find((v) => v.id === selectedVehicleId) ||
-    vehicles.find((v) => v.id === selectedVehicleId) ||
-    filteredAppliedVehicles[0] ||
-    vehicles[0];
+  const profileReadyForBooking =
+    missingProfileDetails.length === 0 &&
+    Boolean(selectedOwnedVehicle) &&
+    Boolean(selectedLicenseNumber);
 
-  const handleHeaderVehicleSwitch = (chosen: VehicleProfile) => {
+  const handleProfileVehicleChange = (vehicleId: string) => {
+    if (!vehicleId) return;
+    const chosen = registeredVehicles.find((v) => v.id === vehicleId);
+    if (!chosen) return;
     onSelectVehicle(chosen.id);
     setDraftVehicleId(chosen.id);
     setDraftWheelerCategory(chosen.wheelerCategory);
@@ -311,12 +333,9 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
 
   const handleDraftWheelerSwitch = (category: WheelerCategory) => {
     setDraftWheelerCategory(category);
-    const matching = vehicles.filter((v) => v.wheelerCategory === category);
-    if (matching.length > 0) {
-      const ownRegistered = driverProfile
-        ? matching.find((m) => m.id === driverProfile.registeredVehicleId)
-        : undefined;
-      setDraftVehicleId((ownRegistered || matching[0]).id);
+    const matchingOwned = registeredVehicles.filter((v) => v.wheelerCategory === category);
+    if (matchingOwned.length > 0) {
+      setDraftVehicleId(matchingOwned[0].id);
     }
   };
 
@@ -383,43 +402,9 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     );
   };
 
-  const saveInlineProfileIfValid = async (): Promise<boolean> => {
-    setProfileFormError(null);
-    setProfileSaving(true);
-    try {
-      await onSaveProfile({
-        fullName: formFullName,
-        email: user.email,
-        phone: formPhone,
-        licenseNumber: formLicense,
-        licenseValidTill: formLicenseValidTill,
-        wheelerCategory: formWheeler,
-        vehicleType: formWheeler === 'two_wheeler' ? 'two_wheeler' : formVehicleType,
-        vehicleModel: formVehicleModel,
-        plateNumber: formPlateNumber,
-        isEv: formIsEv,
-      });
-      setDraftWheelerCategory(formWheeler);
-      setAppliedWheelerCategory(formWheeler);
-      setInlineEditOpen(false);
-      return true;
-    } catch (err: unknown) {
-      setProfileFormError(
-        err instanceof Error ? err.message : 'Please check your license and vehicle details.'
-      );
-      return false;
-    } finally {
-      setProfileSaving(false);
-    }
-  };
-
-  // Explicit Search Button Handler: saves any open inline vehicle/license edit & commits all filters
+  // Explicit Search Button Handler: commits location, time window, and selected profile vehicle
   const handleApplySearch = async () => {
     setLocationDropdownOpen(false);
-    if (inlineEditOpen) {
-      const saved = await saveInlineProfileIfValid();
-      if (!saved) return;
-    }
 
     let chosenLoc = draftLocation;
     const trimmed = locationQuery.trim();
@@ -441,8 +426,8 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     setAppliedEndMin(draftEndMin);
     setAppliedFilterMode(draftFilterMode);
     setAppliedWheelerCategory(draftWheelerCategory);
-    if (draftVehicle?.id) {
-      onSelectVehicle(draftVehicle.id);
+    if (draftVehicleId && registeredVehicles.some((v) => v.id === draftVehicleId)) {
+      onSelectVehicle(draftVehicleId);
     }
     await onSelectLocation(chosenLoc);
   };
@@ -454,8 +439,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     draftEndMin !== appliedEndMin ||
     draftFilterMode !== appliedFilterMode ||
     draftWheelerCategory !== appliedWheelerCategory ||
-    draftVehicle?.id !== selectedVehicleId ||
-    inlineEditOpen;
+    (Boolean(draftVehicleId) && draftVehicleId !== selectedVehicleId);
 
   // Pop-Up Booking Verification & Confirmation Modal State
   const [checkoutModalOpen, setCheckoutModalOpen] = useState(false);
@@ -508,10 +492,11 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
         if (!authOk) rejectionReasons.push('Verification pending');
 
         const vehicleOk =
-          space.allowedTypes.includes(vehicle.vehicleType) &&
-          vehicle.lengthCm <= space.maxLengthCm &&
-          vehicle.widthCm <= space.maxWidthCm &&
-          vehicle.heightCm <= space.maxHeightCm;
+          !previewVehicle ||
+          (space.allowedTypes.includes(previewVehicle.vehicleType) &&
+            previewVehicle.lengthCm <= space.maxLengthCm &&
+            previewVehicle.widthCm <= space.maxWidthCm &&
+            previewVehicle.heightCm <= space.maxHeightCm);
         if (!vehicleOk) rejectionReasons.push('Too small for your vehicle');
 
         const opsOk =
@@ -656,7 +641,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     spaces,
     facilities,
     bookings,
-    vehicle,
+    previewVehicle,
     appliedWheelerCategory,
     activeSlot,
     appliedFilterMode,
@@ -687,6 +672,11 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
   }, [evaluatedList, selectedFacilityId]);
 
   const beginBookingPopup = async (bay: CandidateEvaluation) => {
+    if (!profileReadyForBooking || !selectedOwnedVehicle) {
+      onNavigateProfile?.();
+      return;
+    }
+
     setTargetBay(bay);
     setConfirmedBooking(null);
     setSelectedFacilityId(bay.facilityId);
@@ -698,7 +688,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
     setActiveStage(1);
     setSupervisorNote({
       verdict: 'CHECKING',
-      text: `Checking spot ${bay.spaceCode} at ${bay.facilityName} for your vehicle...`,
+      text: `Checking spot ${bay.spaceCode} at ${bay.facilityName} for ${selectedOwnedVehicle.plateNumber}...`,
     });
 
     try {
@@ -707,7 +697,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: `Book ${bay.spaceCode} at ${bay.facilityName} near ${activeLocation.name} from ${activeSlot.start} to ${activeSlot.end}.`,
-          vehicleId: vehicle.id,
+          vehicleId: selectedOwnedVehicle.id,
           defaultStartTime: activeSlot.start,
           defaultEndTime: activeSlot.end,
           faultInjectionEnabled: false,
@@ -763,35 +753,26 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
   };
 
   const handleBookNowClick = (bay: CandidateEvaluation) => {
-    // Require complete Driver Profile (Driving License & Vehicle Number) before first booking
-    if (!driverProfile || !driverProfile.licenseNumber || !driverProfile.plateNumber) {
-      setPendingBookBay(bay);
-      setProfileFormError(null);
-      setEnrollmentModalOpen(true);
+    // Strictly require profile-registered Driving License, Vehicle Model, and Vehicle Number; redirect to My Profile if any is missing
+    if (!profileReadyForBooking) {
+      onNavigateProfile?.();
       return;
     }
     void beginBookingPopup(bay);
   };
 
-  const handleEnrollmentSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const ok = await saveInlineProfileIfValid();
-    if (!ok) return;
-    setEnrollmentModalOpen(false);
-    if (pendingBookBay) {
-      const bay = pendingBookBay;
-      setPendingBookBay(null);
-      void beginBookingPopup(bay);
-    }
-  };
-
   const handleConfirmAndPay = async () => {
     if (!targetBay) return;
+    if (!profileReadyForBooking || !selectedOwnedVehicle) {
+      setCheckoutModalOpen(false);
+      onNavigateProfile?.();
+      return;
+    }
     setConfirming(true);
     try {
       const created = await onCreateHold({
         spaceId: targetBay.spaceId,
-        vehicleId: vehicle.id,
+        vehicleId: selectedOwnedVehicle.id,
         startMin: activeSlot.startMin,
         endMin: activeSlot.endMin,
       });
@@ -816,7 +797,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* FindParkingView Header with Active Vehicle Readout & Visual Vehicle Switcher */}
+      {/* FindParkingView Header */}
       <header className="rounded-2xl border border-black/[0.08] bg-white p-4 shadow-sm sm:p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -824,121 +805,34 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
               Find verified parking
             </h1>
             <p className="body-6 mt-1 text-[#4B5563]">
-              Choose your vehicle for this booking session and inspect compatible Bengaluru bays in real time.
+              Search verified Bengaluru corridors and check slot compatibility for your selected vehicle.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            {vehicle && (
-              <div className="flex items-center gap-3 rounded-xl border border-[#D93F0B]/30 bg-[#FFF8F5] px-3 py-2">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#FFF0EA] text-[#C83709]">
-                  {vehicle.wheelerCategory === 'two_wheeler' ? (
-                    <Bicycle className="h-4 w-4" weight="bold" />
-                  ) : (
-                    <Car className="h-4 w-4" weight="bold" />
-                  )}
+          {selectedOwnedVehicle && (
+            <div className="flex items-center gap-3 rounded-xl border border-[#D93F0B]/30 bg-[#FFF8F5] px-3 py-2">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#FFF0EA] text-[#C83709]">
+                {selectedOwnedVehicle.wheelerCategory === 'two_wheeler' ? (
+                  <Bicycle className="h-4 w-4" weight="bold" />
+                ) : (
+                  <Car className="h-4 w-4" weight="bold" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="caption-4 uppercase tracking-wider text-[#4B5563]">
+                  Selected Profile Vehicle
                 </div>
-                <div className="min-w-0">
-                  <div className="caption-4 uppercase tracking-wider text-[#4B5563]">
-                    Active Vehicle
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="title-5 truncate text-[#111827]">
-                      {extractVehicleModel(vehicle)}
-                    </span>
-                    <span className="caption-3 font-mono uppercase text-[#C83709]">
-                      {vehicle.plateNumber}
-                    </span>
-                  </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="title-5 truncate text-[#111827]">
+                    {extractVehicleModel(selectedOwnedVehicle)}
+                  </span>
+                  <span className="caption-3 font-mono uppercase text-[#C83709]">
+                    {selectedOwnedVehicle.plateNumber}
+                  </span>
                 </div>
               </div>
-            )}
-
-            {onNavigateProfile && (
-              <button
-                type="button"
-                onClick={onNavigateProfile}
-                className="button-xsm inline-flex items-center gap-1.5 rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#D93F0B] hover:text-[#C83709] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D93F0B]/40"
-              >
-                <Plus className="h-3.5 w-3.5" weight="bold" />
-                <span>{registeredVehicles.length > 0 ? 'Add vehicle' : 'Register vehicle'}</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Visual Registered Vehicle Switcher */}
-        <div className="mt-4 rounded-xl border border-black/[0.06] bg-[#F8F7F4] p-3">
-          <div className="caption-4 mb-2 flex items-center justify-between text-[#4B5563]">
-            <span>
-              {registeredVehicles.length > 0
-                ? 'Switch registered vehicle for upcoming booking'
-                : 'Select vehicle profile (register your own in My Profile)'}
-            </span>
-            <span className="caption-3 tabular-nums text-[#111827]">
-              {headerVehicleOptions.length}{' '}
-              {headerVehicleOptions.length === 1 ? 'vehicle' : 'vehicles'}
-            </span>
-          </div>
-
-          <div
-            role="radiogroup"
-            aria-label="Switch active vehicle for booking"
-            className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
-          >
-            {headerVehicleOptions.map((v) => {
-              const active = v.id === vehicle?.id;
-              const modelName = extractVehicleModel(v);
-              return (
-                <button
-                  key={v.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => handleHeaderVehicleSwitch(v)}
-                  className={`flex items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-left transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D93F0B]/40 ${
-                    active
-                      ? 'border-[#D93F0B] bg-[#FFF0EA] ring-1 ring-[#D93F0B] shadow-sm'
-                      : 'border-black/[0.08] bg-white hover:border-[#FDBA74]'
-                  }`}
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <div
-                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${
-                        active
-                          ? 'bg-[#C83709] text-white'
-                          : 'border border-black/[0.08] bg-[#F8F7F4] text-[#374151]'
-                      }`}
-                    >
-                      {v.wheelerCategory === 'two_wheeler' ? (
-                        <Bicycle className="h-4 w-4" weight="bold" />
-                      ) : (
-                        <Car className="h-4 w-4" weight="bold" />
-                      )}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="title-5 truncate text-[#111827]">
-                        {modelName}
-                      </div>
-                      <div className="caption-3 mt-0.5 flex items-center gap-1.5 font-mono uppercase text-[#C83709]">
-                        <span>{v.plateNumber}</span>
-                        {v.isEv && (
-                          <Lightning
-                            aria-label="Electric Vehicle"
-                            className="h-3 w-3 shrink-0 text-[#047857]"
-                            weight="fill"
-                          />
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  {active && (
-                    <CheckCircle className="h-4 w-4 shrink-0 text-[#C83709]" weight="fill" />
-                  )}
-                </button>
-              );
-            })}
-          </div>
+            </div>
+          )}
         </div>
       </header>
 
@@ -1069,24 +963,34 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
             </div>
           </div>
 
-          {/* Vehicle Picker + Search CTA */}
+          {/* Profile Vehicle Picker + Search CTA */}
           <div className="lg:col-span-4">
             <label htmlFor="find-vehicle" className="caption-3 mb-1 block text-[#4B5563]">
-              Your Vehicle
+              Registered Vehicle (from My Profile)
             </label>
             <div className="flex gap-2">
-              <select
-                id="find-vehicle"
-                value={draftVehicle.id}
-                onChange={(e) => setDraftVehicleId(e.target.value)}
-                className="body-5 min-w-0 flex-1 rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827] transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] focus:border-[#D93F0B] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#D93F0B]/20"
-              >
-                {filteredDraftVehicles.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
+              {registeredVehicles.length > 0 ? (
+                <select
+                  id="find-vehicle"
+                  value={selectedOwnedVehicle?.id || ''}
+                  onChange={(e) => handleProfileVehicleChange(e.target.value)}
+                  className="body-5 min-w-0 flex-1 rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827] transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] focus:border-[#D93F0B] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#D93F0B]/20"
+                >
+                  {registeredVehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {extractVehicleModel(v)} · {v.plateNumber}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onNavigateProfile?.()}
+                  className="caption-3 flex-1 truncate rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-left text-amber-900 hover:border-[#D93F0B]"
+                >
+                  Register vehicle in My Profile &rarr;
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleApplySearch()}
@@ -1098,12 +1002,18 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
             </div>
           </div>
 
-          {/* Parking Time Window */}
+          {/* Single-Day Parking Time Window & Fixed 30-Min Expiry */}
           <div className="sm:col-span-2 lg:col-span-12">
-            <div className="flex flex-col gap-3 rounded-xl border border-[#FED7AA] bg-[#FFF8F4] p-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="caption-3 flex items-center gap-2 text-[#111827]">
-                <Clock className="h-4 w-4 text-[#C83709]" weight="bold" />
-                <span>When do you need parking?</span>
+            <div className="flex flex-col gap-3 rounded-xl border border-[#FED7AA] bg-[#FFF8F4] p-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="space-y-0.5">
+                <div className="caption-3 flex items-center gap-2 text-[#111827]">
+                  <Clock className="h-4 w-4 text-[#C83709]" weight="bold" />
+                  <span>When do you need parking? (Today only)</span>
+                </div>
+                <p className="caption-5 text-[#4B5563]">
+                  Booking expires automatically at{' '}
+                  <strong className="text-[#111827]">{fmtExpiry12(draftEndMin + 30)}</strong> (fixed 30 mins after end time · single day only).
+                </p>
               </div>
 
               <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:flex-none sm:items-center sm:gap-3">
@@ -1153,7 +1063,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
           </div>
         )}
 
-        {/* Filter Chips + Saved License/Vehicle Strip (with Direct Inline Edit) */}
+        {/* Filter Chips + Saved License/Vehicle Strip */}
         <div className="mt-3 flex flex-col gap-3 rounded-xl border border-black/[0.06] bg-[#F8F7F4] p-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-2">
             {FILTER_MODES.map((m) => {
@@ -1191,33 +1101,22 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {driverProfile ? (
+            {profileReadyForBooking && selectedOwnedVehicle ? (
               <div className="caption-3 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[#047857]">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#047857]" weight="fill" />
                 <span className="truncate">
-                  License: {driverProfile.licenseNumber} · Plate:{' '}
-                  {vehicle?.plateNumber || driverProfile.plateNumber}
+                  License: {selectedLicenseNumber} · Model: {extractVehicleModel(selectedOwnedVehicle)} · Plate:{' '}
+                  {selectedOwnedVehicle.plateNumber}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setInlineEditOpen((o) => !o)}
-                  className="caption-3 inline-flex items-center gap-1 text-[#111827] underline hover:text-[#C83709]"
-                >
-                  <PencilSimple className="h-3 w-3" weight="bold" />
-                  <span>{inlineEditOpen ? 'Cancel' : 'Edit'}</span>
-                </button>
               </div>
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setPendingBookBay(null);
-                  setEnrollmentModalOpen(true);
-                }}
+                onClick={() => onNavigateProfile?.()}
                 className="caption-3 flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#D93F0B]"
               >
                 <UserCheck className="h-3.5 w-3.5 shrink-0 text-amber-700" weight="bold" />
-                <span>Add license and vehicle number (required to book)</span>
+                <span>Update license &amp; vehicle in My Profile (required to book)</span>
               </button>
             )}
             <span className="caption-3 text-[#047857]">
@@ -1225,63 +1124,6 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
             </span>
           </div>
         </div>
-
-        {/* Inline Direct License & Vehicle Editor (only opens if user clicks Edit) */}
-        {inlineEditOpen && (
-          <div className="mt-3 rounded-xl border border-black/[0.08] bg-[#F8F7F4] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="caption-3 text-[#111827]">
-                Update driving license and vehicle details, then press Search to apply
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <input
-                type="text"
-                value={formLicense}
-                onChange={(e) => setFormLicense(e.target.value.toUpperCase())}
-                placeholder="Driving License (e.g. KA04...)"
-                className="caption-4 rounded-lg border border-black/[0.1] bg-white px-3 py-2 font-mono uppercase text-[#111827]"
-              />
-              <input
-                type="text"
-                value={formPlateNumber}
-                onChange={(e) => setFormPlateNumber(e.target.value.toUpperCase())}
-                placeholder="Vehicle Number (KA 04 MN 8821)"
-                className="caption-4 rounded-lg border border-black/[0.1] bg-white px-3 py-2 font-mono uppercase text-[#111827]"
-              />
-              <input
-                type="text"
-                value={formVehicleModel}
-                onChange={(e) => setFormVehicleModel(e.target.value)}
-                placeholder="Vehicle Model (e.g. Hyundai Creta)"
-                className="caption-4 rounded-lg border border-black/[0.1] bg-white px-3 py-2 text-[#111827]"
-              />
-              <select
-                value={formWheeler}
-                onChange={(e) => {
-                  const cat = e.target.value as WheelerCategory;
-                  setFormWheeler(cat);
-                  setFormVehicleType(cat === 'two_wheeler' ? 'two_wheeler' : 'hatchback');
-                }}
-                className="caption-4 rounded-lg border border-black/[0.1] bg-white px-3 py-2 text-[#111827]"
-              >
-                <option value="four_wheeler">4 Wheeler</option>
-                <option value="two_wheeler">2 Wheeler</option>
-              </select>
-              <button
-                type="button"
-                disabled={profileSaving}
-                onClick={() => void handleApplySearch()}
-                className="button-xsm rounded-lg bg-[#111827] px-3 py-2 text-white transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-black active:scale-[0.98] disabled:opacity-50"
-              >
-                {profileSaving ? 'Saving...' : 'Save and search'}
-              </button>
-            </div>
-            {profileFormError && (
-              <div className="caption-4 mt-2 text-rose-700">{profileFormError}</div>
-            )}
-          </div>
-        )}
       </section>
 
       {/* Main Split: Live Map + Available Parking Cards */}
@@ -1295,7 +1137,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
             onSelectFacility={setSelectedFacilityId}
             evaluations={evaluatedList}
             locations={locations}
-            defaultTravelMode={vehicle.wheelerCategory === 'two_wheeler' ? 'TWO_WHEELER' : 'DRIVING'}
+            defaultTravelMode={previewVehicle?.wheelerCategory === 'two_wheeler' ? 'TWO_WHEELER' : 'DRIVING'}
             directionsActive={mapDirectionsActive}
             onToggleDirections={setMapDirectionsActive}
             liveTracking={Boolean(bookedNavigationTarget)}
@@ -1420,7 +1262,7 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
                         }}
                         className="button-xsm whitespace-nowrap shrink-0 rounded-md bg-[#C83709] px-3 py-2 text-white shadow-sm transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[#A62B05] active:scale-[0.98]"
                       >
-                        Book now
+                        {profileReadyForBooking ? 'Book now' : 'Update profile to book'}
                       </button>
                     </div>
                   </div>
@@ -1430,162 +1272,6 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
           </div>
         </div>
       </div>
-
-      {/* Mandatory First Time Driver Profile Pop Up (Triggered before booking if incomplete) */}
-      {enrollmentModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/50 p-3 sm:p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Complete Your Driver Profile"
-        >
-          <div className="relative my-auto w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-black/[0.1] bg-white p-5 sm:p-6 shadow-2xl">
-            <div className="flex items-start justify-between gap-3 pb-3">
-              <div>
-                <h2 className="heading-6 text-[#111827]">
-                  Add your license and vehicle details
-                </h2>
-                <p className="caption-5 mt-1 text-[#4B5563]">
-                  We save this once to your account so you do not have to enter it for future bookings.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setEnrollmentModalOpen(false);
-                  setPendingBookBay(null);
-                }}
-                aria-label="Close profile dialog"
-                className="rounded-lg border border-black/[0.08] p-2 text-[#4B5563] transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-[#111827]"
-              >
-                <X className="h-4 w-4" weight="bold" />
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleEnrollmentSubmit(e)} className="mt-3 space-y-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Full Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formFullName}
-                    onChange={(e) => setFormFullName(e.target.value)}
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827]"
-                  />
-                </div>
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Mobile Number
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={formPhone}
-                    onChange={(e) => setFormPhone(e.target.value)}
-                    placeholder="+91 98450 12345"
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Driving License Number
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formLicense}
-                    onChange={(e) => setFormLicense(e.target.value.toUpperCase())}
-                    placeholder="KA04 20220048192"
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 font-mono uppercase text-[#111827]"
-                  />
-                </div>
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    License Expiry Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={formLicenseValidTill}
-                    onChange={(e) => setFormLicenseValidTill(e.target.value)}
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Wheeler Type
-                  </label>
-                  <select
-                    value={formWheeler}
-                    onChange={(e) => {
-                      const cat = e.target.value as WheelerCategory;
-                      setFormWheeler(cat);
-                      setFormVehicleType(cat === 'two_wheeler' ? 'two_wheeler' : 'hatchback');
-                    }}
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827]"
-                  >
-                    <option value="four_wheeler">4 Wheeler</option>
-                    <option value="two_wheeler">2 Wheeler</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Vehicle Model
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formVehicleModel}
-                    onChange={(e) => setFormVehicleModel(e.target.value)}
-                    placeholder={formWheeler === 'two_wheeler' ? 'Ather 450X' : 'Hyundai Creta'}
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 text-[#111827]"
-                  />
-                </div>
-                <div>
-                  <label className="caption-3 mb-1 block text-[#374151]">
-                    Vehicle Number
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formPlateNumber}
-                    onChange={(e) => setFormPlateNumber(e.target.value.toUpperCase())}
-                    placeholder="KA 04 MN 8821"
-                    className="caption-4 w-full rounded-xl border border-black/[0.1] bg-[#F8F7F4] px-3 py-2 font-mono uppercase text-[#111827]"
-                  />
-                </div>
-              </div>
-
-              {profileFormError && (
-                <div className="caption-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
-                  {profileFormError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={profileSaving}
-                className="button-sm w-full rounded-xl bg-[#C83709] px-3 py-2 text-white shadow-sm transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[#A62B05] active:scale-[0.98] disabled:opacity-50"
-              >
-                {profileSaving
-                  ? 'Saving details...'
-                  : pendingBookBay
-                  ? 'Save and continue to booking'
-                  : 'Save vehicle details'}
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* Responsive Pop Up Booking & Instant Confirmation Modal */}
       {checkoutModalOpen &&
@@ -1640,8 +1326,15 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
                     </span>
                     <span>·</span>
                     <span>
-                      {fmt12(confirmedBooking.startMin)} to {fmt12(confirmedBooking.endMin)}
+                      Today, {fmt12(confirmedBooking.startMin)} to {fmt12(confirmedBooking.endMin)}
                     </span>
+                  </div>
+                  <div className="caption-5 text-[#4B5563]">
+                    Fixed expiry:{' '}
+                    <strong className="text-[#111827]">
+                      {fmtExpiry12(confirmedBooking.expiryMin ?? confirmedBooking.endMin + 30)}
+                    </strong>{' '}
+                    (30 mins after booking end)
                   </div>
                 </div>
 
@@ -1733,7 +1426,10 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
                     Confirm your parking · {targetBay.facilityName}
                   </h3>
                   <p className="caption-5 mt-0.5 text-[#4B5563]">
-                    Spot {targetBay.spaceCode} · {activeSlot.label} · {vehicle.label}
+                    Spot {targetBay.spaceCode} · Today, {activeSlot.label} ·{' '}
+                    {selectedOwnedVehicle
+                      ? `${extractVehicleModel(selectedOwnedVehicle)} (${selectedOwnedVehicle.plateNumber})`
+                      : 'Profile vehicle required'}
                   </p>
                 </div>
 
@@ -1821,22 +1517,74 @@ export const FindParkingView: React.FC<FindParkingViewProps> = ({
                 )}
               </div>
 
-              {/* Clean Booking Summary */}
-              <div className="caption-4 mt-4 rounded-xl border border-black/[0.08] bg-[#F8F7F4] p-4 space-y-2">
+              {/* Confirm Driver Profile Dropdowns + Booking Summary */}
+              <div className="caption-4 mt-4 rounded-xl border border-black/[0.08] bg-[#F8F7F4] p-4 space-y-3">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div>
+                    <label htmlFor="modal-license-select" className="caption-5 mb-1 block text-[#4B5563]">
+                      Driving License Number
+                    </label>
+                    <select
+                      id="modal-license-select"
+                      value={selectedLicenseNumber}
+                      onChange={(e) => setSelectedLicenseNumber(e.target.value)}
+                      className="caption-4 w-full rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 font-mono uppercase text-[#111827]"
+                    >
+                      {registeredLicenseOptions.map((lic) => (
+                        <option key={lic} value={lic}>
+                          {lic}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="modal-model-select" className="caption-5 mb-1 block text-[#4B5563]">
+                      Vehicle Model
+                    </label>
+                    <select
+                      id="modal-model-select"
+                      value={selectedOwnedVehicle?.id || ''}
+                      onChange={(e) => handleProfileVehicleChange(e.target.value)}
+                      className="caption-4 w-full rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 text-[#111827]"
+                    >
+                      {registeredVehicles.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {extractVehicleModel(v)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="modal-plate-select" className="caption-5 mb-1 block text-[#4B5563]">
+                      Vehicle Number
+                    </label>
+                    <select
+                      id="modal-plate-select"
+                      value={selectedOwnedVehicle?.id || ''}
+                      onChange={(e) => handleProfileVehicleChange(e.target.value)}
+                      className="caption-4 w-full rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 font-mono uppercase text-[#111827]"
+                    >
+                      {registeredVehicles.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.plateNumber}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 <div className="flex justify-between text-[#374151]">
-                  <span>Vehicle number</span>
-                  <span className="font-mono font-semibold text-[#111827]">
-                    {vehicle.plateNumber || driverProfile?.plateNumber}
+                  <span>Booking window</span>
+                  <span className="font-semibold text-[#111827]">
+                    Today · {fmt12(activeSlot.startMin)} to {fmt12(activeSlot.endMin)}
                   </span>
                 </div>
-                {driverProfile && (
-                  <div className="flex justify-between text-[#374151]">
-                    <span>Driving license</span>
-                    <span className="font-mono font-semibold text-[#047857]">
-                      {driverProfile.licenseNumber}
-                    </span>
-                  </div>
-                )}
+                <div className="flex justify-between text-[#374151]">
+                  <span>Fixed booking expiry</span>
+                  <span className="font-semibold text-[#C83709]">
+                    {fmtExpiry12(activeSlot.endMin + 30)} (30 mins after end)
+                  </span>
+                </div>
                 <div className="flex justify-between text-[#374151]">
                   <span>Spot entrance</span>
                   <span className="font-semibold text-[#111827]">{targetBay.entranceLabel}</span>

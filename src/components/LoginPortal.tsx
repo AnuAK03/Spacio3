@@ -31,7 +31,7 @@ type AdminModeState = 'loading' | 'unclaimed' | 'claimed' | 'env';
 type LegalDocType = 'privacy' | 'terms' | null;
 
 const ROLE_OPTIONS: Array<{
-  role: Extract<UserRole, 'driver' | 'host'>;
+  role: Extract<UserRole, 'driver' | 'host' | 'attendant'>;
   title: string;
   subtitle: string;
   defaultOrg: string;
@@ -59,6 +59,16 @@ const ROLE_OPTIONS: Array<{
     accentBg: 'bg-emerald-50',
     accentBorder: 'border-[#047857] ring-1 ring-[#047857]',
     icon: Key,
+  },
+  {
+    role: 'attendant',
+    title: 'Attendant',
+    subtitle: 'Gate check-in',
+    defaultOrg: 'Gate Attendant Desk',
+    accentText: 'text-[#0F766E]',
+    accentBg: 'bg-teal-50',
+    accentBorder: 'border-[#0F766E] ring-1 ring-[#0F766E]',
+    icon: QrCode,
   },
 ];
 
@@ -305,7 +315,9 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
   const [recoveryPhrase, setRecoveryPhrase] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  const [selectedRole, setSelectedRole] = useState<Extract<UserRole, 'driver' | 'host'>>('driver');
+  const [selectedRole, setSelectedRole] = useState<
+    Extract<UserRole, 'driver' | 'host' | 'attendant'>
+  >('driver');
   const [displayName, setDisplayName] = useState('');
   const [organization, setOrganization] = useState('Bengaluru Commuter');
 
@@ -481,7 +493,17 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
         setError(data.error || 'Account registration failed. Check your details and retry.');
         return;
       }
-      onAuthComplete(data.user as UserSession, String(data.token));
+      setHasRegisteredUsers(true);
+      setPassword('');
+      setConfirmPassword('');
+      setRecoveryPhrase('');
+      setAuthMode('signin');
+      setSuccessMsg(
+        data.message || 'Account created successfully. Please sign in with your email and password.'
+      );
+      window.setTimeout(() => {
+        authEmailInputRef.current?.focus();
+      }, 60);
     } catch {
       setError('Could not reach the authentication service. Try again shortly.');
     } finally {
@@ -779,12 +801,16 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
               id="access-portal"
               className="rounded-3xl border border-black/[0.08] bg-white p-6 shadow-sm lg:col-span-6"
             >
-              {/* Visible 3 Role Selector (Driver, Provider, Admin) */}
+              {/* Visible 4 Role Selector (Driver, Provider, Attendant, Admin) */}
               <div className="mb-4">
                 <div className="mb-2 caption-3 uppercase tracking-wider text-[#4B5563]">
                   Select workspace role
                 </div>
-                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Workspace role">
+                <div
+                  className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+                  role="group"
+                  aria-label="Workspace role"
+                >
                   {ROLE_OPTIONS.map((opt) => {
                     const Icon = opt.icon;
                     const active = authMode !== 'admin' && selectedRole === opt.role;
@@ -1106,13 +1132,25 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
                   <div>
                     <h2 className="heading-5 text-[#111827]">
                       {authMode === 'signin'
-                        ? `Sign in as ${selectedRole === 'host' ? 'Provider' : 'Driver'}`
-                        : `Register as ${selectedRole === 'host' ? 'Provider' : 'Driver'}`}
+                        ? `Sign in as ${
+                            selectedRole === 'host'
+                              ? 'Provider'
+                              : selectedRole === 'attendant'
+                              ? 'Attendant'
+                              : 'Driver'
+                          }`
+                        : `Register as ${
+                            selectedRole === 'host'
+                              ? 'Provider'
+                              : selectedRole === 'attendant'
+                              ? 'Attendant'
+                              : 'Driver'
+                          }`}
                     </h2>
                     <p className="mt-1 caption-2 text-[#4B5563]">
                       {authMode === 'signin'
                         ? 'Enter your email and password to open your workspace.'
-                        : 'Create your Driver or Parking Provider account in seconds.'}
+                        : 'Create your Driver, Parking Provider, or Attendant account, then sign in.'}
                     </p>
                   </div>
 
@@ -1151,7 +1189,16 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
 
                   {!hasRegisteredUsers && authMode === 'register' && (
                     <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 caption-1 text-amber-900">
-                      First time here? Create your Driver or Provider account below to begin.
+                      First time here? Create your account below, then sign in to open your portal.
+                    </div>
+                  )}
+
+                  {successMsg && (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 caption-1 text-[#047857]"
+                    >
+                      {successMsg}
                     </div>
                   )}
 
@@ -1287,6 +1334,8 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
                           <label htmlFor="reg-org" className="mb-1 block title-5 text-[#374151]">
                             {selectedRole === 'host'
                               ? 'Organization name'
+                              : selectedRole === 'attendant'
+                              ? 'Assigned gate or booth'
                               : 'City or commuter label'}
                           </label>
                           <input
@@ -1403,7 +1452,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({ onAuthComplete }) => {
                         className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#C83709] px-3 py-2 button-md text-white transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[#B23008] active:scale-[0.98] disabled:opacity-60"
                       >
                         <span>
-                          {busy ? 'Creating account...' : 'Create account and enter'}
+                          {busy ? 'Creating account...' : 'Create account'}
                         </span>
                         <ArrowRight className="h-4 w-4" />
                       </button>

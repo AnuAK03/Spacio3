@@ -30,7 +30,7 @@ export type SpacePublicationStatus =
 
 export type VerificationStatus = 'verified' | 'pending' | 'suspended';
 
-export type UserRole = 'driver' | 'host' | 'admin';
+export type UserRole = 'driver' | 'host' | 'attendant' | 'admin';
 
 export interface UserSession {
   id: string;
@@ -303,6 +303,9 @@ export interface BookingRecord {
   vehiclePlate?: string;
   startMin: number;
   endMin: number;
+  bookingDate?: string;
+  expiryMin?: number;
+  expiresAt?: string;
   bufferMinutes: number;
   status: BookingStatus;
   baseAmountInr: number;

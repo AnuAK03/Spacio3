@@ -83,6 +83,23 @@ function checkBookingAccess(
   return { found: true, authorized, booking: bk };
 }
 
+function checkGateStaffOrBookingAccess(
+  bookingId: string,
+  user: UserSession
+): { found: boolean; authorized: boolean; booking?: (typeof store.bookings)[number] } {
+  if (user.role === 'attendant') {
+    const bk = store.bookings.find((b) => b.id === bookingId);
+    if (!bk) return { found: false, authorized: false };
+    const fac = store.facilities.find((f) => f.id === bk.facilityId);
+    return {
+      found: true,
+      authorized: Boolean(fac && fac.verificationStatus === 'verified'),
+      booking: bk,
+    };
+  }
+  return checkBookingAccess(bookingId, user);
+}
+
 function checkHostBookingAccess(
   bookingId: string,
   user: UserSession
@@ -152,7 +169,12 @@ async function startServer() {
       'USER_REGISTERED',
       `${result.user.name} (${result.user.email}) registered as ${result.user.role}.`
     );
-    res.status(201).json({ token: result.token, user: result.user });
+    res.status(201).json({
+      ok: true,
+      requiresLogin: true,
+      message: result.message,
+      user: result.user,
+    });
   });
 
   app.post('/api/auth/login', (req, res) => {
@@ -627,8 +649,16 @@ async function startServer() {
   app.post('/api/bookings/hold', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const { spaceId, vehicleId, driverName, driverEmail, driverLicense, startMin, endMin } =
-      req.body ?? {};
+    const {
+      spaceId,
+      vehicleId,
+      driverName,
+      driverEmail,
+      driverLicense,
+      startMin,
+      endMin,
+      clientTimezoneOffsetMin,
+    } = req.body ?? {};
     const effectiveEmail =
       user.role === 'admin' && typeof driverEmail === 'string' && driverEmail.trim()
         ? driverEmail.trim()
@@ -636,13 +666,35 @@ async function startServer() {
     const matchedProfile = store.driverProfiles.find(
       (p) => p.email.toLowerCase() === effectiveEmail.toLowerCase()
     );
-    const effectiveLicense = String(driverLicense || matchedProfile?.licenseNumber || '').trim();
-    if (user.role === 'driver' && effectiveLicense.length < 6) {
-      res.status(400).json({
-        error: 'Please complete your driver profile (Driving License & Vehicle Number) before booking.',
-      });
-      return;
+    const effectiveLicense = String(
+      matchedProfile?.licenseNumber || (user.role === 'admin' ? driverLicense || '' : '')
+    ).trim();
+    const chosenVehicle = store.vehicles.find((v) => v.id === String(vehicleId || ''));
+    const vehicleBelongsToDriver = Boolean(
+      chosenVehicle &&
+        (chosenVehicle.ownerEmail?.toLowerCase() === effectiveEmail.toLowerCase() ||
+          (matchedProfile?.registeredVehicleId &&
+            chosenVehicle.id === matchedProfile.registeredVehicleId))
+    );
+
+    if (user.role === 'driver') {
+      if (
+        !matchedProfile ||
+        effectiveLicense.length < 6 ||
+        !chosenVehicle ||
+        !vehicleBelongsToDriver ||
+        !chosenVehicle.label.trim() ||
+        chosenVehicle.plateNumber.trim().length < 5
+      ) {
+        res.status(400).json({
+          code: 'PROFILE_INCOMPLETE',
+          error:
+            'Please register and select your Driving License Number, Vehicle Model, and Vehicle Number in My Profile before booking.',
+        });
+        return;
+      }
     }
+
     const result = store.createTransactionalHold({
       spaceId: String(spaceId),
       vehicleId: String(vehicleId),
@@ -651,6 +703,8 @@ async function startServer() {
       driverLicense: effectiveLicense || undefined,
       startMin: Number(startMin),
       endMin: Number(endMin),
+      clientTimezoneOffsetMin:
+        typeof clientTimezoneOffsetMin === 'number' ? clientTimezoneOffsetMin : undefined,
     });
     if (!result.ok) {
       res.status(409).json({ error: result.error });
@@ -904,7 +958,7 @@ async function startServer() {
   });
 
   app.post('/api/host/scanner/verify-entry', async (req, res) => {
-    const user = await requireAuth(req, res, ['host', 'admin']);
+    const user = await requireAuth(req, res, ['host', 'attendant', 'admin']);
     if (!user) return;
     const { scannedInput, expectedFacilityId, arrivalMinutesLate } = req.body ?? {};
     const expectedFacId =
@@ -922,6 +976,13 @@ async function startServer() {
         return;
       }
     }
+    if (expectedFacId && user.role === 'attendant') {
+      const fac = store.facilities.find((f) => f.id === expectedFacId);
+      if (!fac || fac.verificationStatus !== 'verified') {
+        res.status(404).json({ error: 'Verified parking location not found.' });
+        return;
+      }
+    }
     const allowedFacilityIds =
       user.role === 'host'
         ? store.facilities
@@ -934,6 +995,7 @@ async function startServer() {
       expectedFacilityId: expectedFacId,
       allowedFacilityIds,
       actorName: user.name,
+      actorRole: user.role,
       arrivalMinutesLate: typeof arrivalMinutesLate === 'number' ? arrivalMinutesLate : undefined,
     });
     if (!result.ok) {
@@ -1056,7 +1118,7 @@ async function startServer() {
   app.post('/api/bookings/:id/confirm-departure', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const access = checkBookingAccess(req.params.id, user);
+    const access = checkGateStaffOrBookingAccess(req.params.id, user);
     if (!access.found) {
       res.status(404).json({ error: 'Booking not found' });
       return;
@@ -1065,7 +1127,10 @@ async function startServer() {
       res.status(403).json({ error: 'Forbidden: you do not have access to confirm departure for this booking.' });
       return;
     }
-    const confirmedBy = user.role === 'host' || user.role === 'admin' ? 'host' : 'driver';
+    const confirmedBy =
+      user.role === 'host' || user.role === 'attendant' || user.role === 'admin'
+        ? 'host'
+        : 'driver';
     const result = store.confirmDepartureAndStartClearance({
       bookingId: req.params.id,
       confirmedBy,

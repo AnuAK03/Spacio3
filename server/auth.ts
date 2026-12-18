@@ -13,7 +13,7 @@ interface StoredUserAccount {
   uid: string;
   email: string;
   displayName: string;
-  role: 'driver' | 'host';
+  role: 'driver' | 'host' | 'attendant';
   organization: string;
   passwordHash: string;
   recoveryHash: string;
@@ -95,6 +95,7 @@ const authStore: PersistedAuthStore = loadAuthStore();
 
 function accentForRole(role: UserRole): string {
   if (role === 'host') return '#047857';
+  if (role === 'attendant') return '#0F766E';
   if (role === 'admin') return '#4338CA';
   return '#C83709';
 }
@@ -144,20 +145,30 @@ export function registerSimpleUser(params: {
   organization: unknown;
   recoveryPhrase: unknown;
 }):
-  | { ok: true; token: string; user: UserSession }
+  | { ok: true; requiresLogin: true; message: string; user: UserSession }
   | { ok: false; status: number; error: string } {
   const email = typeof params.email === 'string' ? params.email.trim().toLowerCase() : '';
   const password = typeof params.password === 'string' ? params.password : '';
   const displayName =
     typeof params.displayName === 'string' ? params.displayName.trim().slice(0, 100) : '';
   const rawRole = params.role === 'provider' ? 'host' : params.role;
-  const role: 'driver' | 'host' | null =
-    rawRole === 'host' ? 'host' : rawRole === 'driver' ? 'driver' : null;
+  const role: 'driver' | 'host' | 'attendant' | null =
+    rawRole === 'host'
+      ? 'host'
+      : rawRole === 'attendant'
+      ? 'attendant'
+      : rawRole === 'driver'
+      ? 'driver'
+      : null;
   const recoveryPhrase =
     typeof params.recoveryPhrase === 'string' ? params.recoveryPhrase.trim().toLowerCase() : '';
 
   if (!role) {
-    return { ok: false, status: 403, error: 'Accounts can only register as Driver or Provider.' };
+    return {
+      ok: false,
+      status: 403,
+      error: 'Accounts can only register as Driver, Provider, or Attendant.',
+    };
   }
   if (!isValidEmail(email)) {
     return { ok: false, status: 400, error: 'Please enter a valid email address.' };
@@ -186,7 +197,11 @@ export function registerSimpleUser(params: {
   }
 
   const defaultOrg =
-    role === 'host' ? 'Bengaluru Parking Partner' : 'Bengaluru Commuter';
+    role === 'host'
+      ? 'Bengaluru Parking Partner'
+      : role === 'attendant'
+      ? 'Gate Attendant Desk'
+      : 'Bengaluru Commuter';
   const organization =
     typeof params.organization === 'string' && params.organization.trim()
       ? params.organization.trim().slice(0, 120)
@@ -209,8 +224,12 @@ export function registerSimpleUser(params: {
   saveAuthStore(authStore);
 
   const user = toUserSession(account);
-  const token = signSessionToken(user);
-  return { ok: true, token, user };
+  return {
+    ok: true,
+    requiresLogin: true,
+    message: 'Account created successfully. Please sign in with your email and password.',
+    user,
+  };
 }
 
 export function loginSimpleUser(params: {
@@ -237,7 +256,7 @@ export function loginSimpleUser(params: {
     return {
       ok: false,
       status: 401,
-      error: 'No accounts registered yet. Please click Register to create your Driver or Provider account.',
+      error: 'No accounts registered yet. Please click Register to create your account.',
     };
   }
 
@@ -438,19 +457,21 @@ export function loginAdminPasscode(params: {
 export function getAuthDirectorySummary(): {
   registeredDrivers: number;
   registeredHosts: number;
+  registeredAttendants: number;
   driverEmails: string[];
   hostEmails: string[];
   recentRegistrations: Array<{
     uid: string;
     displayName: string;
     email: string;
-    role: 'driver' | 'host';
+    role: 'driver' | 'host' | 'attendant';
     organization: string;
     createdAt: string;
   }>;
 } {
   const drivers = authStore.users.filter((u) => u.role === 'driver');
   const hosts = authStore.users.filter((u) => u.role === 'host');
+  const attendants = authStore.users.filter((u) => u.role === 'attendant');
   const recentRegistrations = [...authStore.users]
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     .slice(0, 12)
@@ -466,6 +487,7 @@ export function getAuthDirectorySummary(): {
   return {
     registeredDrivers: drivers.length,
     registeredHosts: hosts.length,
+    registeredAttendants: attendants.length,
     driverEmails: drivers.map((d) => d.email.toLowerCase()),
     hostEmails: hosts.map((h) => h.email.toLowerCase()),
     recentRegistrations,

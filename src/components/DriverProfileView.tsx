@@ -50,6 +50,7 @@ interface DriverProfileViewProps {
   onSaveProfile: (payload: DriverProfilePayload) => Promise<void>;
   onAddVehicle: (payload: NewDriverVehiclePayload) => Promise<void>;
   onDeleteVehicle: (vehicleId: string) => Promise<void>;
+  onFindParking?: () => void;
   onLogout: () => void;
 }
 
@@ -70,6 +71,7 @@ export const DriverProfileView: React.FC<DriverProfileViewProps> = ({
   onSaveProfile,
   onAddVehicle,
   onDeleteVehicle,
+  onFindParking,
   onLogout,
 }) => {
   // Driver license & contact form state
@@ -389,6 +391,49 @@ export const DriverProfileView: React.FC<DriverProfileViewProps> = ({
           </div>
         </div>
       </section>
+
+      {(() => {
+        const hasLicense = Boolean(
+          existingProfile?.licenseNumber && existingProfile.licenseNumber.trim().length >= 6
+        );
+        const hasVehicle = myVehicles.some(
+          (v) => v.label.trim().length >= 2 && v.plateNumber.trim().length >= 5
+        );
+        const ready = hasLicense && hasVehicle;
+        return (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4 ${
+              ready
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                : 'border-amber-200 bg-amber-50 text-amber-950'
+            }`}
+          >
+            <div className="space-y-0.5">
+              <div className="title-5">
+                {ready
+                  ? 'Profile ready for parking slot booking'
+                  : 'Complete your booking details before reserving a parking slot'}
+              </div>
+              <div className="caption-4">
+                {ready
+                  ? `Driving License (${existingProfile?.licenseNumber}) and ${myVehicles.length} vehicle${myVehicles.length === 1 ? '' : 's'} will appear in your Find Parking booking dropdowns.`
+                  : `Required before booking: ${!hasLicense ? 'Driving License Number' : ''}${
+                      !hasLicense && !hasVehicle ? ' and ' : ''
+                    }${!hasVehicle ? 'Vehicle Model & Vehicle Number' : ''}.`}
+              </div>
+            </div>
+            {ready && onFindParking && (
+              <button
+                type="button"
+                onClick={onFindParking}
+                className="rounded-xl bg-[#047857] px-4 py-2 button-xsm text-white hover:bg-[#065F46]"
+              >
+                Go to Find Parking
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Column: My Vehicles Garage + Add Vehicle */}

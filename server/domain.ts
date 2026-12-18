@@ -218,6 +218,7 @@ class ParkPoolStore {
   private hostSandboxBookingIds = new Set<string>();
   private hostSandboxSettlementIds = new Set<string>();
   private seededPortfolioProviderIds = new Set<string>();
+  private bookingTimezoneOffsets = new Map<string, number>();
 
   public providers: ProviderRecord[] = [
     {
@@ -1702,6 +1703,7 @@ class ParkPoolStore {
       vehiclePlate: 'KA-04-MN-8821',
       startMin: 10 * 60,
       endMin: 13 * 60,
+      expiryMin: 13 * 60 + 30,
       bufferMinutes: 15,
       status: 'confirmed',
       baseAmountInr: 210,
@@ -1740,6 +1742,7 @@ class ParkPoolStore {
       vehiclePlate: 'KA-03-AB-4190',
       startMin: 15 * 60,
       endMin: 18 * 60,
+      expiryMin: 18 * 60 + 30,
       bufferMinutes: 15,
       status: 'confirmed',
       baseAmountInr: 165,
@@ -1777,6 +1780,7 @@ class ParkPoolStore {
       vehiclePlate: 'KA-01-XY-2045',
       startMin: 11 * 60 + 30,
       endMin: 14 * 60,
+      expiryMin: 14 * 60 + 30,
       bufferMinutes: 15,
       status: 'occupied',
       baseAmountInr: 100,
@@ -2290,14 +2294,43 @@ class ParkPoolStore {
     return null;
   }
 
+  public computeFixedBookingExpiry(
+    endMin: number,
+    clientTimezoneOffsetMin?: number
+  ): { bookingDate: string; expiryMin: number; expiresAt: string } {
+    const offsetMin =
+      typeof clientTimezoneOffsetMin === 'number' && Number.isFinite(clientTimezoneOffsetMin)
+        ? Math.max(-840, Math.min(840, Math.round(clientTimezoneOffsetMin)))
+        : -330; // Default IST (UTC+05:30)
+    const nowMs = Date.now();
+    const localClock = new Date(nowMs - offsetMin * 60_000);
+    const year = localClock.getUTCFullYear();
+    const month = localClock.getUTCMonth();
+    const day = localClock.getUTCDate();
+    const bookingDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const localMidnightUtcMs = Date.UTC(year, month, day) + offsetMin * 60_000;
+    const expiryMin = endMin + 30;
+    const expiresAt = new Date(localMidnightUtcMs + expiryMin * 60_000).toISOString();
+    return { bookingDate, expiryMin, expiresAt };
+  }
+
   public expireStaleHolds(): number {
     const now = Date.now();
     let expiredCount = 0;
     for (const bk of this.bookings) {
-      if (bk.status === 'held' && bk.holdExpiresAt && Date.parse(bk.holdExpiresAt) < now) {
+      const holdExpired =
+        bk.status === 'held' && Boolean(bk.holdExpiresAt && Date.parse(bk.holdExpiresAt) <= now);
+      const windowExpired =
+        (bk.status === 'held' || bk.status === 'confirmed') &&
+        Boolean(bk.expiresAt && Date.parse(bk.expiresAt) <= now);
+      if (holdExpired || windowExpired) {
         bk.status = 'expired';
         bk.paymentStatus = bk.paymentStatus === 'paid' ? 'paid' : 'failed';
-        bk.auditTrail.push(`${new Date().toISOString().slice(11, 19)}Z Hold Expired -> Inventory Released`);
+        bk.auditTrail.push(
+          windowExpired
+            ? `${new Date().toISOString().slice(11, 19)}Z Booking Expired (30 mins past end time) -> Moved to Past Bookings`
+            : `${new Date().toISOString().slice(11, 19)}Z Hold Expired -> Inventory Released`
+        );
         if (bk.paymentOrderId) {
           const order = this.paymentOrders.find((o) => o.id === bk.paymentOrderId);
           if (order && order.status === 'created') {
@@ -2309,7 +2342,11 @@ class ParkPoolStore {
     }
     if (expiredCount > 0) {
       this.syncOccupancyStates();
-      this.addAudit('Hold Expiry Sweeper', 'HOLDS_EXPIRED', `Released ${expiredCount} abandoned/unpaid checkout hold(s).`);
+      this.addAudit(
+        'Booking Expiry Sweeper',
+        'BOOKINGS_EXPIRED',
+        `Expired ${expiredCount} booking/hold record(s) past window or checkout cutoff.`
+      );
     }
     return expiredCount;
   }
@@ -2984,6 +3021,72 @@ class ParkPoolStore {
 
     const cleanEmail = user.email.trim().toLowerCase();
     const cleanName = user.name.trim().toLowerCase();
+
+    if (user.role === 'attendant') {
+      const visibleFacilities = this.facilities.filter(
+        (f) => !this.hostSandboxFacilityIds.has(f.id) && f.verificationStatus === 'verified'
+      );
+      const visibleFacilityIds = new Set(visibleFacilities.map((f) => f.id));
+      const visibleSpaces = this.spaces.filter(
+        (s) => visibleFacilityIds.has(s.facilityId) && s.publicationStatus === 'approved'
+      );
+      const visibleSpaceIds = new Set(visibleSpaces.map((s) => s.id));
+      const gateBookings = this.bookings.filter((b) => visibleFacilityIds.has(b.facilityId));
+      const gateBookingIds = new Set(gateBookings.map((b) => b.id));
+      const gateLifecycleEvents = this.lifecycleEvents.filter(
+        (ev) => gateBookingIds.has(ev.bookingId) || visibleSpaceIds.has(ev.spaceId)
+      );
+      const attendantLogs = this.auditLogs.filter(
+        (log) =>
+          log.actor.toLowerCase().includes(cleanName) ||
+          log.actor.toLowerCase().includes('attendant') ||
+          log.action.includes('QR') ||
+          log.action.includes('DEPARTURE')
+      );
+
+      return {
+        pilotZone: this.pilotZone,
+        destinationName: this.destinationName,
+        destinationCoords: this.destinationCoords,
+        locations: BENGALURU_LOCATIONS,
+        vehicles: [],
+        driverProfiles: [],
+        providers: [],
+        evidenceChecklists: EVIDENCE_CHECKLISTS,
+        facilities: visibleFacilities,
+        spaces: visibleSpaces,
+        bookings: gateBookings,
+        paymentOrders: [],
+        webhookEvents: [],
+        refunds: [],
+        settlements: [],
+        transactions: [],
+        incidents: [],
+        disputes: [],
+        userReports: [],
+        notifications: [],
+        wallets: [],
+        lifecycleEvents: gateLifecycleEvents,
+        analytics: {
+          totalGmvInr: 0,
+          platformRevenueInr: 0,
+          totalRefundedInr: 0,
+          totalSettledHostInr: 0,
+          approvedProviders: 0,
+          pendingProviders: 0,
+          approvedSpaces: visibleSpaces.length,
+          pendingSpaces: 0,
+          activeBookings: gateBookings.filter((b) =>
+            ['held', 'confirmed', 'checked-in', 'occupied'].includes(b.status)
+          ).length,
+          duplicateWebhooksBlocked: 0,
+          openIncidents: 0,
+          openDisputes: 0,
+          expiringProviders: 0,
+        },
+        auditLogs: attendantLogs,
+      };
+    }
 
     if (user.role === 'host') {
       const ownProviders = this.providers.filter(
@@ -4229,6 +4332,7 @@ class ParkPoolStore {
     driverLicense?: string;
     startMin: number;
     endMin: number;
+    clientTimezoneOffsetMin?: number;
   }): { ok: boolean; booking?: BookingRecord; error?: string } {
     this.expireStaleHolds();
     this.syncOccupancyStates();
@@ -4237,6 +4341,20 @@ class ParkPoolStore {
     }
     this.bookingLock = true;
     try {
+      if (
+        !Number.isFinite(params.startMin) ||
+        !Number.isFinite(params.endMin) ||
+        params.startMin < 0 ||
+        params.endMin <= params.startMin ||
+        params.endMin > 23 * 60 + 30
+      ) {
+        return {
+          ok: false,
+          error:
+            'Bookings are single-day only and must end by 11:30 PM so expiry remains strictly 30 mins after booking end.',
+        };
+      }
+
       const space = this.spaces.find((s) => s.id === params.spaceId);
       if (!space) return { ok: false, error: 'SPACE_NOT_FOUND' };
       const facility = this.facilities.find((f) => f.id === space.facilityId);
@@ -4281,7 +4399,16 @@ class ParkPoolStore {
       const id = `BK-2026-${Math.floor(4200 + Math.random() * 5700)}`;
       const accessCode = `PKP-${facility.id.slice(-2)}-${space.id.slice(-2)}-${Math.floor(100 + Math.random() * 899)}`;
       const nowIso = new Date().toISOString();
-      const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const expiryInfo = this.computeFixedBookingExpiry(
+        params.endMin,
+        params.clientTimezoneOffsetMin
+      );
+      if (typeof params.clientTimezoneOffsetMin === 'number') {
+        this.bookingTimezoneOffsets.set(id, params.clientTimezoneOffsetMin);
+      }
+      const holdExpiresAt = new Date(
+        Math.min(Date.now() + 10 * 60 * 1000, Date.parse(expiryInfo.expiresAt))
+      ).toISOString();
       const matchedProfile = params.driverEmail
         ? this.driverProfiles.find(
             (p) => p.email.toLowerCase() === params.driverEmail?.toLowerCase()
@@ -4302,6 +4429,9 @@ class ParkPoolStore {
         vehiclePlate: vehicle.plateNumber,
         startMin: params.startMin,
         endMin: params.endMin,
+        bookingDate: expiryInfo.bookingDate,
+        expiryMin: expiryInfo.expiryMin,
+        expiresAt: expiryInfo.expiresAt,
         bufferMinutes: space.bufferMinutes,
         status: 'held',
         baseAmountInr: quote.baseAmountInr,
@@ -4320,7 +4450,7 @@ class ParkPoolStore {
         qrPassToken: signBookingQrToken(id, facility.id, accessCode),
         overstayStatus: 'none',
         auditTrail: [
-          `${nowIso.slice(11, 19)}Z Transactional Hold Created (10m expiry)`,
+          `${nowIso.slice(11, 19)}Z Transactional Hold Created (Expiry fixed at ${formatMinutesToTime(expiryInfo.expiryMin)} · 30m post-end)`,
           `${nowIso.slice(11, 19)}Z Server Quote Locked: ₹${quote.totalAmountInr} INR`,
         ],
       };
@@ -4337,7 +4467,7 @@ class ParkPoolStore {
       this.addAudit(
         'Transactional Booking Service',
         'BOOKING_HOLD_CREATED',
-        `${record.id} held ${space.spaceCode} (${formatMinutesToTime(params.startMin)}–${formatMinutesToTime(params.endMin)})`
+        `${record.id} held ${space.spaceCode} (${formatMinutesToTime(params.startMin)}–${formatMinutesToTime(params.endMin)} · expires ${formatMinutesToTime(expiryInfo.expiryMin)})`
       );
       return { ok: true, booking: record };
     } finally {
@@ -4560,6 +4690,13 @@ class ParkPoolStore {
         req.requestedEndMin
       );
       bk.endMin = req.requestedEndMin;
+      bk.expiryMin = bk.endMin + 30;
+      if (bk.expiresAt) {
+        bk.expiresAt = this.computeFixedBookingExpiry(
+          bk.endMin,
+          this.bookingTimezoneOffsets.get(bk.id)
+        ).expiresAt;
+      }
       bk.baseAmountInr = newQuote.baseAmountInr;
       bk.platformFeeInr = newQuote.platformFeeInr;
       bk.gstInr = newQuote.gstInr;
@@ -4983,15 +5120,24 @@ class ParkPoolStore {
     arrivalMinutesLate?: number;
     actorName: string;
   }): { ok: boolean; booking?: BookingRecord; error?: string } {
+    this.expireStaleHolds();
     const bk = this.bookings.find((b) => b.id === input.bookingId);
     if (!bk) return { ok: false, error: 'Booking not found' };
     if (bk.status === 'checked-in' || bk.status === 'occupied') {
       return { ok: true, booking: bk };
     }
+    if (bk.expiresAt && Date.now() >= Date.parse(bk.expiresAt)) {
+      bk.status = 'expired';
+      this.syncOccupancyStates();
+      return {
+        ok: false,
+        error: 'Booking has expired (30 minutes past booking end time) and moved to Past Bookings.',
+      };
+    }
     if (bk.status !== 'confirmed') {
       return {
         ok: false,
-        error: `Only paid confirmed bookings can scan QR for check-in (current status: ${bk.status}).`,
+        error: `Only paid confirmed bookings can check in (current status: ${bk.status}).`,
       };
     }
 
@@ -5339,6 +5485,13 @@ class ParkPoolStore {
     const newEnd = newStart + duration;
     bk.startMin = newStart;
     bk.endMin = newEnd;
+    bk.expiryMin = newEnd + 30;
+    if (bk.expiresAt) {
+      bk.expiresAt = this.computeFixedBookingExpiry(
+        newEnd,
+        this.bookingTimezoneOffsets.get(bk.id)
+      ).expiresAt;
+    }
     bk.overstayResolution.status = 'rescheduled';
     bk.overstayResolution.detail = `Rescheduled at ₹0 fee to ${formatMinutesToTime(newStart)}–${formatMinutesToTime(newEnd)}.`;
     bk.auditTrail.push(`${ts} Free Reschedule Confirmed -> ${formatMinutesToTime(newStart)}–${formatMinutesToTime(newEnd)}`);
@@ -5841,6 +5994,7 @@ class ParkPoolStore {
     expectedFacilityId?: string;
     allowedFacilityIds?: string[];
     actorName: string;
+    actorRole?: UserRole;
     arrivalMinutesLate?: number;
   }): {
     ok: boolean;
@@ -5848,9 +6002,10 @@ class ParkPoolStore {
     lifecycleEvent?: AutonomousLifecycleEvent;
     error?: string;
   } {
+    this.expireStaleHolds();
     const raw = input.scannedInput.trim();
     if (!raw) {
-      return { ok: false, error: 'Scan or enter a driver Entry QR payload, Gate PIN, or Booking ID.' };
+      return { ok: false, error: 'Scan or enter a driver Entry QR payload, Spot Access PIN, or Booking ID.' };
     }
 
     let targetBooking: BookingRecord | undefined;
@@ -5880,10 +6035,11 @@ class ParkPoolStore {
     }
 
     if (!targetBooking) {
+      const upperRaw = raw.toUpperCase();
       targetBooking = this.bookings.find(
         (b) =>
-          b.id.toUpperCase() === raw.toUpperCase() ||
-          b.accessCode.toUpperCase() === raw.toUpperCase()
+          b.id.toUpperCase() === upperRaw ||
+          b.accessCode.toUpperCase() === upperRaw
       );
       if (targetBooking) {
         tokenForVerify = targetBooking.qrPassToken || targetBooking.accessCode;
@@ -5893,7 +6049,7 @@ class ParkPoolStore {
     if (!targetBooking) {
       return {
         ok: false,
-        error: 'No matching confirmed booking found for this QR code or Gate PIN.',
+        error: 'No matching booking found for this QR code, Spot Access PIN, or Booking ID.',
       };
     }
 
@@ -5910,16 +6066,26 @@ class ParkPoolStore {
     if (input.expectedFacilityId && targetBooking.facilityId !== input.expectedFacilityId) {
       return {
         ok: false,
-        error: `QR pass is for ${targetBooking.facilityName}, not this host scanner facility.`,
+        error: `QR pass / PIN is for ${targetBooking.facilityName}, not the selected scanner location.`,
       };
     }
+
+    if (targetBooking.status === 'expired') {
+      return {
+        ok: false,
+        error: `Booking ${targetBooking.id} expired (more than 30 minutes past booking end time) and moved to Past Bookings.`,
+      };
+    }
+
+    const scannerSourceLabel =
+      input.actorRole === 'attendant' ? 'Attendant Gate Scanner' : 'Host Scanner';
 
     const res = this.verifyQrCheckin({
       bookingId: targetBooking.id,
       scannedToken: tokenForVerify,
-      scanMethod: 'camera',
+      scanMethod: tokenForVerify === targetBooking.accessCode ? 'manual_token' : 'camera',
       arrivalMinutesLate: input.arrivalMinutesLate,
-      actorName: `Host Scanner (${input.actorName})`,
+      actorName: `${scannerSourceLabel} (${input.actorName})`,
     });
     if (!res.ok || !res.booking) {
       return { ok: false, error: res.error };
@@ -5935,22 +6101,22 @@ class ParkPoolStore {
       facilityName: bk.facilityName,
       trigger: 'entry_scan',
       createdAt: new Date().toISOString(),
-      outcomeSummary: `Host scanner verified ${bk.vehiclePlate || bk.vehicleLabel} (${bk.id}). Status -> CHECKED_IN, Bay -> OCCUPIED.`,
+      outcomeSummary: `${scannerSourceLabel} verified ${bk.vehiclePlate || bk.vehicleLabel} (${bk.id}). Status -> CHECKED_IN, Bay -> OCCUPIED.`,
       resultingOccupancyState: 'OCCUPIED',
       executionMode: 'deterministic_service',
       steps: [
         {
           stepNumber: 1,
-          agentName: 'Host Scanner Identification',
-          action: 'Verified Driver QR & Vehicle Plate',
-          detail: `Scanned ${bk.id} (${bk.vehiclePlate || bk.vehicleLabel}) at ${fac?.entranceLabel || bk.entranceLabel}.`,
+          agentName: scannerSourceLabel,
+          action: 'Verified Driver QR / Spot Access PIN & Plate',
+          detail: `Verified ${bk.id} (${bk.vehiclePlate || bk.vehicleLabel}) at ${fac?.entranceLabel || bk.entranceLabel}.`,
           status: 'done',
         },
         {
           stepNumber: 2,
           agentName: 'Occupancy Monitor Agent',
           action: 'Session Started -> OCCUPIED',
-          detail: `Tracking session until scheduled end ${formatMinutesToTime(bk.endMin)}.`,
+          detail: `Tracking session until scheduled end ${formatMinutesToTime(bk.endMin)} (expires ${formatMinutesToTime(bk.expiryMin ?? bk.endMin + 30)}).`,
           status: 'done',
         },
       ],
@@ -6382,6 +6548,13 @@ class ParkPoolStore {
         offer.requestedEndMin
       );
       bk.endMin = offer.requestedEndMin;
+      bk.expiryMin = bk.endMin + 30;
+      if (bk.expiresAt) {
+        bk.expiresAt = this.computeFixedBookingExpiry(
+          bk.endMin,
+          this.bookingTimezoneOffsets.get(bk.id)
+        ).expiresAt;
+      }
       bk.baseAmountInr = newQuote.baseAmountInr;
       bk.platformFeeInr = newQuote.platformFeeInr;
       bk.gstInr = newQuote.gstInr;
@@ -7023,8 +7196,17 @@ class ParkPoolStore {
     const profile = this.driverProfiles.find(
       (p) => p.email.toLowerCase() === cleanEmail
     );
-    if (profile && !this.vehicles.some((v) => v.id === profile.registeredVehicleId)) {
+    if (
+      profile &&
+      (!profile.registeredVehicleId || !this.vehicles.some((v) => v.id === profile.registeredVehicleId))
+    ) {
       profile.registeredVehicleId = vehicleRecord.id;
+      profile.wheelerCategory = vehicleRecord.wheelerCategory;
+      profile.vehicleType = vehicleRecord.vehicleType;
+      profile.plateNumber = vehicleRecord.plateNumber;
+      profile.vehicleModel = cleanModel;
+      profile.isEv = vehicleRecord.isEv;
+      profile.updatedAt = new Date().toISOString();
     }
 
     this.addAudit(
@@ -7062,14 +7244,20 @@ class ParkPoolStore {
     const profile = this.driverProfiles.find(
       (p) => p.email.toLowerCase() === cleanEmail
     );
-    if (profile && profile.registeredVehicleId === vehicleId && remainingOwned[0]) {
+    if (profile && profile.registeredVehicleId === vehicleId) {
       const nextVeh = remainingOwned[0];
-      profile.registeredVehicleId = nextVeh.id;
-      profile.wheelerCategory = nextVeh.wheelerCategory;
-      profile.vehicleType = nextVeh.vehicleType;
-      profile.plateNumber = nextVeh.plateNumber;
-      profile.vehicleModel = nextVeh.label.replace(/\s*\([^)]*\)\s*$/, '').trim() || nextVeh.label;
-      profile.isEv = nextVeh.isEv;
+      if (nextVeh) {
+        profile.registeredVehicleId = nextVeh.id;
+        profile.wheelerCategory = nextVeh.wheelerCategory;
+        profile.vehicleType = nextVeh.vehicleType;
+        profile.plateNumber = nextVeh.plateNumber;
+        profile.vehicleModel = nextVeh.label.replace(/\s*\([^)]*\)\s*$/, '').trim() || nextVeh.label;
+        profile.isEv = nextVeh.isEv;
+      } else {
+        profile.registeredVehicleId = '';
+        profile.vehicleModel = '';
+        profile.plateNumber = '';
+      }
       profile.updatedAt = new Date().toISOString();
     }
 
@@ -7081,7 +7269,7 @@ class ParkPoolStore {
 
     return {
       ok: true,
-      nextActiveVehicleId: remainingOwned[0]?.id || this.vehicles[0]?.id,
+      nextActiveVehicleId: remainingOwned[0]?.id || '',
       vehicles: remainingOwned,
     };
   }

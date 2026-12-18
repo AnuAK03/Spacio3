@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowCounterClockwise,
   Bell,
@@ -107,6 +107,12 @@ function fmt12(min: number): string {
   return `${h12}:${String(m).padStart(2, '0')} ${period}`;
 }
 
+function fmtExpiry12(expiryMin: number): string {
+  const wrapped = expiryMin >= 24 * 60 ? expiryMin - 24 * 60 : expiryMin;
+  const suffix = expiryMin >= 24 * 60 ? ' (after midnight)' : '';
+  return `${fmt12(wrapped)}${suffix}`;
+}
+
 function friendlyStatusLabel(bk: BookingRecord): { label: string; colorClass: string } {
   if (bk.status === 'held') {
     return { label: 'Reserved, waiting for payment', colorClass: 'text-[#C83709]' };
@@ -175,19 +181,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [walletBusy, setWalletBusy] = useState(false);
   const [showLedger, setShowLedger] = useState(false);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [pastFilter, setPastFilter] = useState<
-    'all' | 'completed' | 'refunded' | 'cancelled'
+    'all' | 'completed' | 'expired' | 'refunded' | 'cancelled'
   >('all');
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const isBookingRefunded = (b: BookingRecord) =>
     b.refundStatus === 'refunded' ||
     b.paymentStatus === 'refunded' ||
     b.paymentStatus === 'partially_refunded';
 
+  const isBookingExpired = (b: BookingRecord) =>
+    b.status === 'expired' ||
+    ((b.status === 'held' || b.status === 'confirmed') &&
+      Boolean(b.expiresAt && nowTick >= Date.parse(b.expiresAt)));
+
   const isPastBooking = (b: BookingRecord) =>
     b.status === 'completed' ||
     b.status === 'cancelled' ||
-    b.status === 'expired' ||
+    isBookingExpired(b) ||
     isBookingRefunded(b);
 
   const activeBookings = bookings.filter((b) => !isPastBooking(b));
@@ -196,20 +215,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const completedPastCount = pastBookings.filter(
     (b) => b.status === 'completed' && !isBookingRefunded(b)
   ).length;
+  const expiredPastCount = pastBookings.filter(
+    (b) => isBookingExpired(b) && !isBookingRefunded(b)
+  ).length;
   const refundedPastCount = pastBookings.filter(isBookingRefunded).length;
   const cancelledPastCount = pastBookings.filter(
-    (b) => (b.status === 'cancelled' || b.status === 'expired') && !isBookingRefunded(b)
+    (b) => b.status === 'cancelled' && !isBookingRefunded(b)
   ).length;
 
   const filteredPastBookings = pastBookings.filter((b) => {
     if (pastFilter === 'completed') {
       return b.status === 'completed' && !isBookingRefunded(b);
     }
+    if (pastFilter === 'expired') {
+      return isBookingExpired(b) && !isBookingRefunded(b);
+    }
     if (pastFilter === 'refunded') {
       return isBookingRefunded(b);
     }
     if (pastFilter === 'cancelled') {
-      return (b.status === 'cancelled' || b.status === 'expired') && !isBookingRefunded(b);
+      return b.status === 'cancelled' && !isBookingRefunded(b);
     }
     return true;
   });
@@ -488,7 +513,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           ·
                         </span>
                         <span className="caption-3 text-[#111827]">
-                          {fmt12(bk.startMin)} to {fmt12(bk.endMin)}
+                          {bk.bookingDate || new Date(bk.createdAt).toLocaleDateString()} · {fmt12(bk.startMin)} to {fmt12(bk.endMin)}
+                        </span>
+                        <span aria-hidden="true" className="text-black/20">
+                          ·
+                        </span>
+                        <span className="caption-4 text-[#C83709]">
+                          Expires {fmtExpiry12(bk.expiryMin ?? bk.endMin + 30)}
                         </span>
                         <span aria-hidden="true" className="text-black/20">
                           ·
@@ -911,7 +942,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <h2>Past Bookings</h2>
             </div>
             <p className="caption-5 mt-1 text-[#4B5563]">
-              Completed visits, refunded trips, and cancelled reservations.
+              Completed visits, expired bookings, refunded trips, and cancelled reservations.
             </p>
           </div>
 
@@ -920,6 +951,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               [
                 { id: 'all', label: `All (${pastBookings.length})` },
                 { id: 'completed', label: `Completed (${completedPastCount})` },
+                { id: 'expired', label: `Expired (${expiredPastCount})` },
                 { id: 'refunded', label: `Refunded (${refundedPastCount})` },
                 { id: 'cancelled', label: `Cancelled (${cancelledPastCount})` },
               ] as const
@@ -951,6 +983,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="space-y-3">
             {filteredPastBookings.map((bk) => {
               const refunded = isBookingRefunded(bk);
+              const expired = isBookingExpired(bk);
               const statusMeta = refunded
                 ? {
                     label:
@@ -966,8 +999,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     toneClass: 'border-emerald-200 bg-emerald-50 text-[#047857]',
                     Icon: CheckCircle,
                   }
+                : expired
+                ? {
+                    label: 'Expired',
+                    toneClass: 'border-amber-300 bg-amber-50 text-amber-900',
+                    Icon: Clock,
+                  }
                 : {
-                    label: bk.status === 'expired' ? 'Expired' : 'Cancelled',
+                    label: 'Cancelled',
                     toneClass: 'border-rose-200 bg-rose-50 text-rose-700',
                     Icon: XCircle,
                   };
@@ -988,8 +1027,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           <span>{statusMeta.label}</span>
                         </span>
                         <span className="text-[#374151]">
-                          {new Date(bk.createdAt).toLocaleDateString()} · {fmt12(bk.startMin)} to{' '}
-                          {fmt12(bk.endMin)}
+                          {bk.bookingDate || new Date(bk.createdAt).toLocaleDateString()} · {fmt12(bk.startMin)} to{' '}
+                          {fmt12(bk.endMin)} · Expiry {fmtExpiry12(bk.expiryMin ?? bk.endMin + 30)}
                         </span>
                         {refunded && (
                           <span className="font-mono font-semibold text-teal-700">
